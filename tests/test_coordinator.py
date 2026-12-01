@@ -19,6 +19,7 @@ from custom_components.sleepme_thermostat.sleepme_api import (
     SleepMeAuthError,
     SleepMeConnectionError,
     SleepMeRateLimited,
+    SleepMeSlotReserved,
 )
 from custom_components.sleepme_thermostat.update_manager import (
     BedExitReportRefresh,
@@ -456,6 +457,66 @@ async def test_repeated_skipped_polls_eventually_surface_as_a_failure(
     poll.side_effect = SleepMeRateLimited("full")
     await coordinator.async_refresh()
     assert coordinator.last_update_success is True
+
+
+async def test_polls_held_for_a_command_never_make_entities_unavailable(
+    hass: HomeAssistant, mock_sleepme_client: AsyncMock
+) -> None:
+    """A slot reserved for a waiting command frees within a minute.
+
+    Those skips do not use up the allowance for genuine limiter refusals.
+    """
+    entry = _entry()
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    coordinator = entry.runtime_data.coordinator
+    poll = coordinator.client.get_device_status
+
+    poll.side_effect = SleepMeSlotReserved("held for a command")
+    for _ in range(4):
+        await coordinator.async_refresh()
+        assert coordinator.last_update_success is True
+
+    poll.side_effect = SleepMeRateLimited("full")
+    outcomes = []
+    for _ in range(3):
+        await coordinator.async_refresh()
+        outcomes.append(coordinator.last_update_success)
+    assert outcomes == [True, True, False]
+
+
+async def test_report_refresh_refused_locally_keeps_the_last_reports(
+    hass: HomeAssistant,
+    mock_sleepme_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """53 report sensors must not go unavailable for a request never sent."""
+    freezer.move_to("2026-07-13 12:00:00+00:00")
+    mock_sleepme_client.get_sleep_reports.side_effect = _one_report_per_requested_date
+    coordinator = _report_coordinator(hass)
+    await coordinator.async_refresh()
+    data_before = coordinator.data
+
+    mock_sleepme_client.get_sleep_reports.side_effect = SleepMeSlotReserved("held")
+    await coordinator.async_refresh()
+
+    assert coordinator.last_update_success is True
+    assert coordinator.data == data_before
+    assert coordinator.latest_summary["total_sleep_duration"] == 420 * 60
+
+
+async def test_first_report_refresh_refused_locally_still_fails(
+    hass: HomeAssistant,
+    mock_sleepme_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """With nothing to keep, a refusal is reported like any failed fetch."""
+    freezer.move_to("2026-07-13 12:00:00+00:00")
+    mock_sleepme_client.get_sleep_reports.side_effect = SleepMeRateLimited("full")
+    coordinator = _report_coordinator(hass)
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success is False
 
 
 # ---------- a reopened session keeps the finalized report ---------------------

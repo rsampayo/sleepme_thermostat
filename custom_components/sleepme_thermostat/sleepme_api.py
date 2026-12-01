@@ -12,7 +12,9 @@ Local rate limiting treats reads and commands differently:
   keeps its last data and polls again next interval.
 - A command (any other method) is a person or an automation asking for a
   change, so it waits for the next free slot, up to COMMAND_MAX_WAIT, instead
-  of failing with an error toast.
+  of failing with an error toast. Waiting commands are served in arrival
+  order, and while any command waits, reads are refused so a poll cannot take
+  the slot it is waiting for.
 
 Does NOT:
 - Manage its own httpx client lifecycle. The client is HA's shared instance,
@@ -49,9 +51,10 @@ RATE_LIMIT_WINDOW = 60  # seconds
 # entity-flap when an install sits at the per-account ceiling (e.g. 3 devices
 # polling at 20s = 9 req/min exactly).
 RATE_LIMIT_EDGE_GRACE = 5.0  # seconds
-# How long a command may wait for a free slot. Polls are evenly spaced, so on
-# an account that polls below the ceiling a slot frees up within seconds.
-COMMAND_MAX_WAIT = 30.0  # seconds
+# How long a command may wait for a free slot. Reads are held back while a
+# command waits, so every entry in the window expires within one window and
+# the k-th waiting command (k <= MAX_REQUESTS_PER_MINUTE) gets a slot in time.
+COMMAND_MAX_WAIT = float(RATE_LIMIT_WINDOW)  # seconds
 DEFAULT_RETRIES = 3
 BACKOFF_BASE_429 = 30  # seconds
 BACKOFF_BASE_5XX = 10  # seconds
@@ -71,6 +74,10 @@ class SleepMeAuthError(SleepMeAPIError):
 
 class SleepMeRateLimited(SleepMeAPIError):
     """Local rate-limiter would have blocked the request. Caller decides retry."""
+
+
+class SleepMeSlotReserved(SleepMeRateLimited):
+    """A read was refused because a command is waiting for the next slot."""
 
 
 class SleepMeConnectionError(SleepMeAPIError):
@@ -120,6 +127,8 @@ class SleepMeAPI:
         self.token = token
         self.client = get_async_client(hass)
         self._request_times: deque[float] = deque(maxlen=max_requests_per_minute)
+        # Commands waiting for a slot, oldest first. Guarded by _lock.
+        self._waiting_commands: deque[object] = deque()
         self._lock = asyncio.Lock()
 
     # No close() — the httpx client is HA's shared instance and we must not close it.
@@ -212,53 +221,95 @@ class SleepMeAPI:
         """Record the request, wait for a slot, or raise.
 
         Sliding window: drop entries older than RATE_LIMIT_WINDOW, then check
-        capacity. At capacity, the request may wait for the oldest entry to
-        expire: a read for at most RATE_LIMIT_EDGE_GRACE, because multi-device
-        installs at the ceiling routinely tip a few ms past the edge, and a
-        command for at most COMMAND_MAX_WAIT, because refusing it would drop
-        what the user just asked for. A longer wait raises: caller decides.
+        capacity.
 
-        The lock is released while waiting, so other callers are not held up
-        behind a waiting command. A waiter therefore owns nothing: when it
-        wakes it re-checks capacity, because another caller may have taken the
-        slot, and waits again if there is still time before its deadline.
+        A read never takes a slot a command is waiting for: with a command in
+        line it is refused at once (SleepMeSlotReserved), which the caller
+        treats as a skipped poll. Otherwise a read at capacity may wait up to
+        RATE_LIMIT_EDGE_GRACE, because multi-device installs at the ceiling
+        routinely tip a few ms past the edge.
+
+        A command at capacity joins the line and waits up to COMMAND_MAX_WAIT.
+        Commands are served in arrival order: one takes a free slot only once
+        every command ahead of it has one. Waiting happens outside the lock,
+        so each wake-up re-checks capacity.
         """
         is_command = method.upper() != "GET"
         max_wait = COMMAND_MAX_WAIT if is_command else RATE_LIMIT_EDGE_GRACE
         deadline = time.monotonic() + max_wait
+        ticket: object | None = None
 
-        while True:
-            async with self._lock:
-                now = time.monotonic()
-                self._drop_expired_requests(now)
-                maxlen = self._request_times.maxlen
-                if maxlen is None or len(self._request_times) < maxlen:
-                    self._request_times.append(now)
-                    return
+        try:
+            while True:
+                async with self._lock:
+                    now = time.monotonic()
+                    self._drop_expired_requests(now)
+                    maxlen = self._request_times.maxlen
+                    if maxlen is None:
+                        self._request_times.append(now)
+                        return
+                    free = maxlen - len(self._request_times)
+                    if is_command:
+                        ahead = (
+                            self._waiting_commands.index(ticket)
+                            if ticket is not None
+                            else len(self._waiting_commands)
+                        )
+                    else:
+                        ahead = len(self._waiting_commands)
+                    if free > ahead:
+                        self._request_times.append(now)
+                        return
+                    if not is_command and self._waiting_commands:
+                        _LOGGER.debug(
+                            "Local rate limit: %s %s refused; the next slot is "
+                            "reserved for a waiting command",
+                            method,
+                            endpoint,
+                        )
+                        raise SleepMeSlotReserved(
+                            f"{method} {endpoint}: slot reserved for a command"
+                        )
 
-                wait = RATE_LIMIT_WINDOW - (now - self._request_times[0])
-                if now + wait > deadline:
-                    # A refused read is routine: the coordinator keeps its
-                    # last data and says so if it has to give up. A refused
-                    # command is worth a warning: the user's request is lost.
-                    _LOGGER.log(
-                        logging.WARNING if is_command else logging.DEBUG,
-                        "Local rate limit hit on %s %s; would need %.1fs. Rejecting.",
-                        method,
-                        endpoint,
-                        wait,
-                    )
-                    raise SleepMeRateLimited(
-                        f"{method} {endpoint}: local rate-limiter at capacity"
-                    )
+                    # Entries expire oldest first. This request needs the
+                    # (ahead - free + 1)-th expiry, at the earliest.
+                    needed = ahead - free
+                    if needed < len(self._request_times):
+                        earliest = RATE_LIMIT_WINDOW - (
+                            now - self._request_times[needed]
+                        )
+                    else:
+                        earliest = float(RATE_LIMIT_WINDOW)
+                    if now + earliest > deadline:
+                        # A refused read is routine: the coordinator keeps its
+                        # last data and says so if it has to give up. A refused
+                        # command is worth a warning: the user's request is lost.
+                        _LOGGER.log(
+                            logging.WARNING if is_command else logging.DEBUG,
+                            "Local rate limit hit on %s %s; would need %.1fs. "
+                            "Rejecting.",
+                            method,
+                            endpoint,
+                            earliest,
+                        )
+                        raise SleepMeRateLimited(
+                            f"{method} {endpoint}: local rate-limiter at capacity"
+                        )
+                    if is_command and ticket is None:
+                        ticket = object()
+                        self._waiting_commands.append(ticket)
+                    wait = RATE_LIMIT_WINDOW - (now - self._request_times[0])
 
-            _LOGGER.debug(
-                "Local rate limit full on %s %s; waiting %.3fs for a slot",
-                method,
-                endpoint,
-                wait,
-            )
-            await asyncio.sleep(max(wait, 0.0))
+                _LOGGER.debug(
+                    "Local rate limit full on %s %s; waiting %.3fs for a slot",
+                    method,
+                    endpoint,
+                    wait,
+                )
+                await asyncio.sleep(max(wait, 0.0))
+        finally:
+            if ticket is not None:
+                self._waiting_commands.remove(ticket)
 
     def _drop_expired_requests(self, now: float) -> None:
         while self._request_times and now - self._request_times[0] >= RATE_LIMIT_WINDOW:

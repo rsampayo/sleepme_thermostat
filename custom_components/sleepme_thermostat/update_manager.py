@@ -40,6 +40,7 @@ from .sleepme_api import (
     SleepMeAuthError,
     SleepMeConnectionError,
     SleepMeRateLimited,
+    SleepMeSlotReserved,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -98,10 +99,17 @@ class SleepMeUpdateManager(DataUpdateCoordinator):
             # rather than flipping every entity to unavailable.
             if not isinstance(err.__cause__, SleepMeRateLimited):
                 raise
-            if (
-                self.data is None
-                or self._consecutive_skipped_polls >= MAX_CONSECUTIVE_SKIPPED_POLLS
-            ):
+            if self.data is None:
+                raise
+            # A slot held for a waiting command frees within one window, so
+            # it does not count toward giving up on the data.
+            if isinstance(err.__cause__, SleepMeSlotReserved):
+                _LOGGER.debug(
+                    "[Device %s] Poll skipped for a waiting command; keeping last data",
+                    self.device_id,
+                )
+                return self.data
+            if self._consecutive_skipped_polls >= MAX_CONSECUTIVE_SKIPPED_POLLS:
                 raise
             self._consecutive_skipped_polls += 1
             _LOGGER.debug(
@@ -181,8 +189,16 @@ class SleepReportUpdateManager(DataUpdateCoordinator[list[dict[str, Any]]]):
         if self._pending_backfill is None:
             self._pending_backfill = older_windows
 
-        # The newest window decides whether this refresh succeeded.
-        newest_reports = await self._async_fetch_window(newest_window, time_zone)
+        # The newest window decides whether this refresh succeeded. A request
+        # our own limiter refused never reached Sleepme; reports change about
+        # once a day, so the last ones stand until the next attempt.
+        try:
+            newest_reports = await self._async_fetch_window(newest_window, time_zone)
+        except UpdateFailed as err:
+            if self.data is None or not isinstance(err.__cause__, SleepMeRateLimited):
+                raise
+            _LOGGER.debug("Sleep report refresh skipped by the local rate limiter")
+            return self.data
         self.held_report_dates = self._merge(
             newest_reports, overwrite=True, today=today
         )
