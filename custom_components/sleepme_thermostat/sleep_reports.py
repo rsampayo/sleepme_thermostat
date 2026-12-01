@@ -38,6 +38,20 @@ def latest_sleep_report(reports: list[dict[str, Any]]) -> dict[str, Any] | None:
     return max(candidates, key=lambda item: item[0])[1]
 
 
+def has_finalized_session(report: dict[str, Any] | None) -> bool:
+    """Return whether a report has at least one session with an exit time.
+
+    While the sleeper is back in bed, Sleepme reopens the night's session and
+    serves that date without it until they get up again.
+    """
+    if not isinstance(report, dict):
+        return False
+    return any(
+        _parse_datetime(session.get("exit_bed_time")) is not None
+        for session in _sessions(report)
+    )
+
+
 def hypnogram_timeline(report: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Return every hypnogram segment of a report with absolute timestamps.
 

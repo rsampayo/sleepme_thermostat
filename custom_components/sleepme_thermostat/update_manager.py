@@ -29,6 +29,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import MAX_SLEEP_REPORT_DAYS_BACK, SLEEP_REPORT_BACKFILL_INTERVAL
 from .sleep_reports import (
+    has_finalized_session,
     hypnogram_timeline,
     latest_sleep_report,
     summarize_sleep_history,
@@ -150,6 +151,8 @@ class SleepReportUpdateManager(DataUpdateCoordinator[list[dict[str, Any]]]):
         self._steady_interval = timedelta(seconds=scan_interval)
         self._backfill_interval = timedelta(seconds=SLEEP_REPORT_BACKFILL_INTERVAL)
         self._reports_by_date: dict[date, dict[str, Any]] = {}
+        # Dates whose finalized report is kept while Sleepme serves them empty.
+        self.held_report_dates: list[date] = []
         # None until the first tick decides which older windows are owed.
         self._pending_backfill: list[tuple[date, int]] | None = None
         super().__init__(
@@ -180,7 +183,9 @@ class SleepReportUpdateManager(DataUpdateCoordinator[list[dict[str, Any]]]):
 
         # The newest window decides whether this refresh succeeded.
         newest_reports = await self._async_fetch_window(newest_window, time_zone)
-        self._merge(newest_reports, overwrite=True)
+        self.held_report_dates = self._merge(
+            newest_reports, overwrite=True, today=today
+        )
 
         if self._pending_backfill:
             await self._async_backfill_one_window(time_zone)
@@ -221,7 +226,7 @@ class SleepReportUpdateManager(DataUpdateCoordinator[list[dict[str, Any]]]):
             )
             return
         # A fresher copy from the newest window wins over a backfilled one.
-        self._merge(reports, overwrite=False)
+        self._merge(reports, overwrite=False, today=dt_util.now().date())
         self._pending_backfill.pop(0)
 
     async def _async_fetch_window(
@@ -236,14 +241,40 @@ class SleepReportUpdateManager(DataUpdateCoordinator[list[dict[str, Any]]]):
             )
         )
 
-    def _merge(self, reports: list[dict[str, Any]], *, overwrite: bool) -> None:
-        """Cache reports by calendar date, ignoring ones without a valid date."""
+    def _merge(
+        self, reports: list[dict[str, Any]], *, overwrite: bool, today: date
+    ) -> list[date]:
+        """Cache reports by calendar date, ignoring ones without a valid date.
+
+        Getting back into bed reopens the night's session, and Sleepme then
+        serves that date with no finished session until the sleeper is up
+        again. Overwriting would fall back to the previous night for hours, so
+        a recent finalized report is kept instead. Older dates take whatever
+        Sleepme returns. Returns the dates that were kept this way.
+        """
+        held: list[date] = []
+        hold_from = today - timedelta(days=1)
         for report in reports:
             report_date = _parse_report_date(report.get("date"))
             if report_date is None:
                 continue
-            if overwrite or report_date not in self._reports_by_date:
-                self._reports_by_date[report_date] = report
+            cached = self._reports_by_date.get(report_date)
+            if cached is not None and not overwrite:
+                continue
+            if (
+                report_date >= hold_from
+                and has_finalized_session(cached)
+                and not has_finalized_session(report)
+            ):
+                _LOGGER.debug(
+                    "Sleepme returned no finished session for %s; keeping the "
+                    "finalized report until the session closes again",
+                    report_date,
+                )
+                held.append(report_date)
+                continue
+            self._reports_by_date[report_date] = report
+        return held
 
     def _evict_older_than(self, cutoff: date) -> None:
         """Drop cached dates that fell out of the history range."""

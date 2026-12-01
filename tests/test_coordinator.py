@@ -458,6 +458,111 @@ async def test_repeated_skipped_polls_eventually_surface_as_a_failure(
     assert coordinator.last_update_success is True
 
 
+# ---------- a reopened session keeps the finalized report ---------------------
+
+
+def _night(report_date: str, exit_time: str, minutes: int = 420) -> dict:
+    return {
+        "date": report_date,
+        "sleep_score_percent": 74,
+        "sessions": [
+            {
+                "enter_bed_time": f"{report_date}T00:00:00+00:00",
+                "exit_bed_time": exit_time,
+                "total_sleep_duration": minutes,
+            }
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    "reopened_sessions",
+    [[], None, [{"total_sleep_duration": 300, "exit_bed_time": None}]],
+    ids=["no-sessions", "null-sessions", "session-without-exit"],
+)
+async def test_reopened_session_keeps_the_finalized_report(
+    hass: HomeAssistant,
+    mock_sleepme_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+    reopened_sessions: list | None,
+) -> None:
+    """Back in bed after the report landed: the morning's numbers stay put."""
+    freezer.move_to("2026-07-13 15:00:00+00:00")
+    yesterday = _night("2026-07-12", "2026-07-12T13:00:00+00:00", minutes=480)
+    finalized = _night("2026-07-13", "2026-07-13T13:00:00+00:00")
+    mock_sleepme_client.get_sleep_reports.return_value = [yesterday, finalized]
+    coordinator = _report_coordinator(hass)
+    await coordinator.async_refresh()
+    assert coordinator.latest_summary["date"] == date(2026, 7, 13)
+
+    reopened = {"date": "2026-07-13", "sessions": reopened_sessions}
+    mock_sleepme_client.get_sleep_reports.return_value = [yesterday, reopened]
+    await coordinator.async_refresh()
+
+    assert coordinator.last_update_success is True
+    assert coordinator.latest_summary["date"] == date(2026, 7, 13)
+    assert coordinator.latest_summary["total_sleep_duration"] == 420 * 60
+    assert coordinator.held_report_dates == [date(2026, 7, 13)]
+    assert coordinator.history_summary["tracked_nights_7d"] == 2
+
+    merged = _night("2026-07-13", "2026-07-13T14:30:00+00:00", minutes=470)
+    mock_sleepme_client.get_sleep_reports.return_value = [yesterday, merged]
+    await coordinator.async_refresh()
+
+    assert coordinator.latest_summary["total_sleep_duration"] == 470 * 60
+    assert coordinator.held_report_dates == []
+
+
+async def test_older_emptied_report_is_not_held(
+    hass: HomeAssistant,
+    mock_sleepme_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Only the last two dates can be a reopened session; older ones follow Sleepme."""
+    freezer.move_to("2026-07-13 15:00:00+00:00")
+    older = _night("2026-07-10", "2026-07-10T13:00:00+00:00")
+    mock_sleepme_client.get_sleep_reports.return_value = [older]
+    coordinator = _report_coordinator(hass)
+    await coordinator.async_refresh()
+    assert coordinator.latest_summary["date"] == date(2026, 7, 10)
+
+    mock_sleepme_client.get_sleep_reports.return_value = [
+        {"date": "2026-07-10", "sessions": []}
+    ]
+    await coordinator.async_refresh()
+
+    assert coordinator.held_report_dates == []
+    assert coordinator.latest_summary == {}
+
+
+async def test_emptied_nap_on_a_two_session_report_is_not_held(
+    hass: HomeAssistant,
+    mock_sleepme_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """A report that still has a finished session is Sleepme's current word."""
+    freezer.move_to("2026-07-13 15:00:00+00:00")
+    two_sessions = _night("2026-07-13", "2026-07-13T06:00:00+00:00")
+    two_sessions["sessions"].append(
+        {
+            "enter_bed_time": "2026-07-13T12:00:00+00:00",
+            "exit_bed_time": "2026-07-13T12:30:00+00:00",
+            "total_sleep_duration": 25,
+        }
+    )
+    mock_sleepme_client.get_sleep_reports.return_value = [two_sessions]
+    coordinator = _report_coordinator(hass)
+    await coordinator.async_refresh()
+    assert coordinator.latest_summary["total_sleep_duration"] == 445 * 60
+
+    one_session = _night("2026-07-13", "2026-07-13T06:00:00+00:00")
+    mock_sleepme_client.get_sleep_reports.return_value = [one_session]
+    await coordinator.async_refresh()
+
+    assert coordinator.held_report_dates == []
+    assert coordinator.latest_summary["total_sleep_duration"] == 420 * 60
+
+
 # ---------- a lasting bed exit refreshes the reports early ---------------------
 
 BED_EXIT_DELAY = timedelta(minutes=20)

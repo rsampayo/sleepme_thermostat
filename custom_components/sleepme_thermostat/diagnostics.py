@@ -69,6 +69,9 @@ async def async_get_config_entry_diagnostics(
                 "pending_backfill_windows": (
                     report_coordinator.pending_backfill_windows
                 ),
+                "held_report_dates": [
+                    held.isoformat() for held in report_coordinator.held_report_dates
+                ],
                 "bed_exit_refresh_pending": (
                     data.bed_exit_refresh.pending
                     if data.bed_exit_refresh is not None
