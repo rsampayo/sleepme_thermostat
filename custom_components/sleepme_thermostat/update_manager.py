@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -305,6 +305,7 @@ class BedExitReportRefresh:
         delay: timedelta,
         retry_delay: timedelta,
         max_retries: int,
+        match_window: timedelta,
     ) -> None:
         self._hass = hass
         self._live = live_coordinator
@@ -314,7 +315,9 @@ class BedExitReportRefresh:
         self._max_retries = max_retries
         self._was_in_bed: bool | None = None
         self._cancel_timer: CALLBACK_TYPE | None = None
-        self._report_date_at_exit: date | None = None
+        self._match_window = match_window
+        self._exit_time: datetime | None = None
+        self._report_exit_before: datetime | None = None
         self._retries_left = 0
 
     @property
@@ -340,12 +343,29 @@ class BedExitReportRefresh:
         detected = data.get("status", {}).get("user_detected")
         return detected if isinstance(detected, bool) else None
 
-    def _latest_report_date(self) -> date | None:
-        return self._reports.latest_summary.get("date")
+    def _latest_report_exit(self) -> datetime | None:
+        value = self._reports.latest_summary.get("exit_bed_time")
+        # A timestamp without an offset cannot be placed against our clock.
+        if not isinstance(value, datetime) or value.tzinfo is None:
+            return None
+        return value
 
     def _new_report_arrived(self) -> bool:
-        latest = self._latest_report_date()
-        return latest is not None and latest != self._report_date_at_exit
+        """Return whether the latest report covers the bed exit being waited on.
+
+        Comparing report dates is not enough: a nap keeps the date, and a
+        history load after a failed first refresh changes it without
+        delivering this exit's report. The report's own exit time must be
+        newer than before the exit and close to it. Sleepme's exit time can
+        trail the Tracker's, or precede it when a short return to bed is not
+        counted, hence the window.
+        """
+        latest = self._latest_report_exit()
+        if latest is None or self._exit_time is None:
+            return False
+        if self._report_exit_before is not None and latest <= self._report_exit_before:
+            return False
+        return latest >= self._exit_time - self._match_window
 
     @callback
     def _handle_live_update(self) -> None:
@@ -357,7 +377,8 @@ class BedExitReportRefresh:
             self._cancel()
         elif self._was_in_bed and not in_bed and not self.pending:
             _LOGGER.debug("Bed empty; refreshing sleep reports in %s", self._delay)
-            self._report_date_at_exit = self._latest_report_date()
+            self._exit_time = dt_util.utcnow()
+            self._report_exit_before = self._latest_report_exit()
             self._retries_left = self._max_retries
             self._schedule(self._delay)
         self._was_in_bed = in_bed

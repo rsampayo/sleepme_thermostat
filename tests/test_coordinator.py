@@ -568,6 +568,7 @@ async def test_emptied_nap_on_a_two_session_report_is_not_held(
 BED_EXIT_DELAY = timedelta(minutes=20)
 BED_EXIT_RETRY_DELAY = timedelta(minutes=15)
 BED_EXIT_MAX_RETRIES = 2
+BED_EXIT_MATCH_WINDOW = timedelta(minutes=60)
 
 
 async def _tracker_pair(
@@ -586,6 +587,7 @@ async def _tracker_pair(
         delay=BED_EXIT_DELAY,
         retry_delay=BED_EXIT_RETRY_DELAY,
         max_retries=BED_EXIT_MAX_RETRIES,
+        match_window=BED_EXIT_MATCH_WINDOW,
     )
     return live, reports, refresher
 
@@ -597,10 +599,24 @@ async def _set_in_bed(
     await live.async_refresh()
 
 
-def _with_new_night(sleep_reports: list[dict]) -> list[dict]:
-    """Return the fixture reports plus a finalized report for 2026-07-13."""
-    newest = dict(next(r for r in sleep_reports if r["date"] == "2026-07-12"))
-    newest["date"] = "2026-07-13"
+def _with_new_night(
+    sleep_reports: list[dict], exit_time: str = "2026-07-13T07:10:00+00:00"
+) -> list[dict]:
+    """Return the fixture reports plus a 2026-07-13 report ending at exit_time.
+
+    The tests leave the bed at 07:00 UTC; Sleepme's exit usually trails that.
+    """
+    newest = {
+        "date": "2026-07-13",
+        "sleep_score_percent": 80,
+        "sessions": [
+            {
+                "enter_bed_time": "2026-07-12T23:00:00+00:00",
+                "exit_bed_time": exit_time,
+                "total_sleep_duration": 420,
+            }
+        ],
+    }
     return [r for r in sleep_reports if r["date"] != "2026-07-13"] + [newest]
 
 
@@ -778,6 +794,188 @@ async def test_back_in_bed_cancels_a_pending_retry(
     stop()
     # Let the coordinator's request debouncer finish its cooldown.
     await _advance(hass, freezer, timedelta(seconds=11))
+
+
+async def _count_refreshes_after_exit(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    live: SleepMeUpdateManager,
+    reports: SleepReportUpdateManager,
+    refresher: BedExitReportRefresh,
+    tracker_status: dict,
+) -> int:
+    """Leave the bed, let every refresh and retry run, return how many ran."""
+    stop = refresher.start()
+    with patch.object(
+        reports, "async_request_refresh", wraps=reports.async_request_refresh
+    ) as request_refresh:
+        await _set_in_bed(live, tracker_status, False)
+        await _advance(hass, freezer, BED_EXIT_DELAY + timedelta(seconds=1))
+        for _ in range(BED_EXIT_MAX_RETRIES + 1):
+            await _advance(hass, freezer, BED_EXIT_RETRY_DELAY)
+        count = request_refresh.call_count
+    stop()
+    await _advance(hass, freezer, timedelta(seconds=11))
+    return count
+
+
+async def test_report_ending_long_before_the_exit_is_not_the_exit_report(
+    hass: HomeAssistant,
+    mock_sleepme_client: AsyncMock,
+    tracker_status: dict,
+    sleep_reports: list[dict],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """A report whose exit is more than the window before ours keeps retrying."""
+    freezer.move_to("2026-07-13 07:00:00+00:00")
+    live, reports, refresher = await _tracker_pair(
+        hass, mock_sleepme_client, tracker_status
+    )
+    mock_sleepme_client.get_sleep_reports.return_value = _with_new_night(
+        sleep_reports, exit_time="2026-07-13T05:55:00+00:00"
+    )
+    count = await _count_refreshes_after_exit(
+        hass, freezer, live, reports, refresher, tracker_status
+    )
+    assert count == 1 + BED_EXIT_MAX_RETRIES
+
+
+async def test_report_ending_inside_the_window_before_the_exit_counts(
+    hass: HomeAssistant,
+    mock_sleepme_client: AsyncMock,
+    tracker_status: dict,
+    sleep_reports: list[dict],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Sleepme can drop a short return to bed, so its exit may precede ours."""
+    freezer.move_to("2026-07-13 07:00:00+00:00")
+    live, reports, refresher = await _tracker_pair(
+        hass, mock_sleepme_client, tracker_status
+    )
+    mock_sleepme_client.get_sleep_reports.return_value = _with_new_night(
+        sleep_reports, exit_time="2026-07-13T06:31:00+00:00"
+    )
+    count = await _count_refreshes_after_exit(
+        hass, freezer, live, reports, refresher, tracker_status
+    )
+    assert count == 1
+
+
+async def test_history_loaded_after_a_failed_start_is_not_the_exit_report(
+    hass: HomeAssistant,
+    mock_sleepme_client: AsyncMock,
+    tracker_status: dict,
+    sleep_reports: list[dict],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """The first report fetch failed, so nothing was known at the exit.
+
+    Loading the older nights afterwards must not end the retries.
+    """
+    freezer.move_to("2026-07-13 07:00:00+00:00")
+    mock_sleepme_client.get_sleep_reports.side_effect = SleepMeConnectionError("down")
+    live, reports, refresher = await _tracker_pair(
+        hass, mock_sleepme_client, tracker_status
+    )
+    assert reports.latest_summary == {}
+    mock_sleepme_client.get_sleep_reports.side_effect = None
+    mock_sleepme_client.get_sleep_reports.return_value = sleep_reports
+
+    count = await _count_refreshes_after_exit(
+        hass, freezer, live, reports, refresher, tracker_status
+    )
+    assert count == 1 + BED_EXIT_MAX_RETRIES
+
+
+async def test_nap_on_the_same_date_is_recognised(
+    hass: HomeAssistant,
+    mock_sleepme_client: AsyncMock,
+    tracker_status: dict,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """The date does not change for an afternoon nap; its exit time does."""
+    freezer.move_to("2026-07-13 15:00:00+00:00")
+    morning = _night("2026-07-13", "2026-07-13T06:30:00+00:00")
+    mock_sleepme_client.get_sleep_reports.return_value = [morning]
+    live, reports, refresher = await _tracker_pair(
+        hass, mock_sleepme_client, tracker_status
+    )
+    with_nap = _night("2026-07-13", "2026-07-13T06:30:00+00:00")
+    with_nap["sessions"].append(
+        {
+            "enter_bed_time": "2026-07-13T14:00:00+00:00",
+            "exit_bed_time": "2026-07-13T15:05:00+00:00",
+            "total_sleep_duration": 50,
+        }
+    )
+    mock_sleepme_client.get_sleep_reports.return_value = [with_nap]
+
+    count = await _count_refreshes_after_exit(
+        hass, freezer, live, reports, refresher, tracker_status
+    )
+    assert count == 1
+
+
+async def test_reopened_morning_stops_on_the_merged_report(
+    hass: HomeAssistant,
+    mock_sleepme_client: AsyncMock,
+    tracker_status: dict,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Back in bed after the report landed, then up again.
+
+    The held report is the baseline; only the merged session ends the retries.
+    """
+    freezer.move_to("2026-07-13 07:00:00+00:00")
+    first_exit = _night("2026-07-13", "2026-07-13T06:00:00+00:00")
+    mock_sleepme_client.get_sleep_reports.return_value = [first_exit]
+    live, reports, refresher = await _tracker_pair(
+        hass, mock_sleepme_client, tracker_status
+    )
+    mock_sleepme_client.get_sleep_reports.return_value = [
+        {"date": "2026-07-13", "sessions": []}
+    ]
+    await reports.async_refresh()
+    assert reports.held_report_dates == [date(2026, 7, 13)]
+
+    stop = refresher.start()
+    with patch.object(
+        reports, "async_request_refresh", wraps=reports.async_request_refresh
+    ) as request_refresh:
+        await _set_in_bed(live, tracker_status, False)
+        await _advance(hass, freezer, BED_EXIT_DELAY + timedelta(seconds=1))
+        assert refresher.pending is True
+
+        merged = _night("2026-07-13", "2026-07-13T06:55:00+00:00", minutes=470)
+        mock_sleepme_client.get_sleep_reports.return_value = [merged]
+        await _advance(hass, freezer, BED_EXIT_RETRY_DELAY)
+
+        assert request_refresh.call_count == 2
+        assert refresher.pending is False
+        assert reports.latest_summary["total_sleep_duration"] == 470 * 60
+    stop()
+    await _advance(hass, freezer, timedelta(seconds=11))
+
+
+async def test_report_time_without_an_offset_is_ignored(
+    hass: HomeAssistant,
+    mock_sleepme_client: AsyncMock,
+    tracker_status: dict,
+    sleep_reports: list[dict],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """A naive timestamp cannot be compared with our clock; it must not raise."""
+    freezer.move_to("2026-07-13 07:00:00+00:00")
+    live, reports, refresher = await _tracker_pair(
+        hass, mock_sleepme_client, tracker_status
+    )
+    mock_sleepme_client.get_sleep_reports.return_value = _with_new_night(
+        sleep_reports, exit_time="2026-07-13T07:10:00"
+    )
+    count = await _count_refreshes_after_exit(
+        hass, freezer, live, reports, refresher, tracker_status
+    )
+    assert count == 1 + BED_EXIT_MAX_RETRIES
 
 
 async def test_short_bed_exit_costs_no_request(

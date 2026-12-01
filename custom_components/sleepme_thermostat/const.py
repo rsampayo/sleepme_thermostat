@@ -67,3 +67,7 @@ SLEEP_REPORT_BED_EXIT_REFRESH_DELAY = 20 * 60
 # three requests per bed exit that lasts.
 SLEEP_REPORT_BED_EXIT_RETRY_DELAY = 15 * 60
 SLEEP_REPORT_BED_EXIT_MAX_RETRIES = 2
+# A report belongs to a bed exit when its own exit time is within this much of
+# the Tracker's. On 2026-11-27 Sleepme's exit came 29 minutes before the one
+# the refresh was waiting on, because a 90-second return to bed was not counted.
+SLEEP_REPORT_EXIT_MATCH_WINDOW = 60 * 60

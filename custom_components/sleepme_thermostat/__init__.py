@@ -44,6 +44,7 @@ from .const import (
     SLEEP_REPORT_BED_EXIT_MAX_RETRIES,
     SLEEP_REPORT_BED_EXIT_REFRESH_DELAY,
     SLEEP_REPORT_BED_EXIT_RETRY_DELAY,
+    SLEEP_REPORT_EXIT_MATCH_WINDOW,
     SLEEP_REPORT_HISTORY_DAYS,
 )
 from .helpers import is_sleep_tracker
@@ -228,6 +229,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: SleepMeConfigEntry) -> b
             delay=timedelta(seconds=SLEEP_REPORT_BED_EXIT_REFRESH_DELAY),
             retry_delay=timedelta(seconds=SLEEP_REPORT_BED_EXIT_RETRY_DELAY),
             max_retries=SLEEP_REPORT_BED_EXIT_MAX_RETRIES,
+            match_window=timedelta(seconds=SLEEP_REPORT_EXIT_MATCH_WINDOW),
         )
         entry.async_on_unload(bed_exit_refresh.start())
 
