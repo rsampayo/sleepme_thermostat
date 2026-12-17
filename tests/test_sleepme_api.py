@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -14,6 +16,7 @@ from custom_components.sleepme_thermostat.sleepme_api import (
     SleepMeAPI,
     SleepMeAuthError,
     SleepMeRateLimited,
+    SleepMeSlotReserved,
 )
 from homeassistant.core import HomeAssistant
 
@@ -209,6 +212,23 @@ async def test_401_raises_auth_error_immediately(api: SleepMeAPI) -> None:
     assert mock_sleep.await_count == 0
 
 
+async def test_query_parameters_are_passed_to_httpx(api: SleepMeAPI) -> None:
+    """The transport passes sleep-report query parameters separately from URLs."""
+    response = MagicMock()
+    response.raise_for_status = MagicMock()
+    response.json = MagicMock(return_value={"reports": []})
+    api.client.request.return_value = response
+
+    params = {
+        "start_date": "2026-07-13",
+        "days_back": 6,
+        "time_zone": "Europe/Budapest",
+    }
+    await api.api_request("GET", "sleep-reports", params=params, retries=0)
+
+    assert api.client.request.await_args.kwargs["params"] == params
+
+
 async def test_compute_backoff_falls_back_when_no_retry_after() -> None:
     """Static computation: base * 2**(attempt-1)."""
     resp = _http_response(429)
@@ -304,16 +324,18 @@ async def test_read_with_the_same_wait_is_still_refused(api: SleepMeAPI) -> None
     assert clock.slept == []
 
 
-async def test_command_beyond_the_maximum_wait_raises(api: SleepMeAPI) -> None:
+async def test_command_waits_up_to_a_full_window(api: SleepMeAPI) -> None:
+    """Every entry expires within one window, so a lone command always gets in."""
     clock = _ScriptedClock()
     for _ in range(MAX_REQUESTS_PER_MINUTE):
         api._request_times.append(clock.now - 5.0)  # a slot frees in 55 s
+    api.client.request.return_value = _ok_response()
 
     with _scripted(clock)[0], _scripted(clock)[1]:
-        with pytest.raises(SleepMeRateLimited):
-            await api.api_request("PATCH", "devices/x", data={}, retries=0)
+        result = await api.api_request("PATCH", "devices/x", data={}, retries=0)
 
-    assert clock.slept == []
+    assert result == {"ok": True}
+    assert clock.slept == [55.0]
 
 
 def test_negative_retry_after_falls_back_to_computed_backoff() -> None:
@@ -383,3 +405,206 @@ async def test_waiter_gives_up_at_its_deadline_after_a_recheck(
     assert clock.slept == [20.0]
     assert len(api._request_times) == MAX_REQUESTS_PER_MINUTE
     api.client.request.assert_not_called()
+
+
+# ---------- waiting commands go first, in arrival order ------------------------
+
+
+class _EventClock:
+    """A fake clock whose sleep really suspends, so callers run concurrently.
+
+    Only the transport module sees it; the test's own asyncio.sleep stays real.
+    """
+
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = start
+        self._sleepers: list[tuple[float, asyncio.Future[None]]] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._sleepers.append((self.now + max(seconds, 0.0), future))
+        await future
+
+    async def run_until(self, until: float, *, wake_at_until: bool = True) -> None:
+        """Advance to `until`, waking each sleeper at its own time, in order.
+
+        With wake_at_until=False, sleepers due exactly at `until` stay asleep,
+        so a caller arriving at that instant goes first. That is how a poll
+        timer, scheduled 30 s earlier, beats a command that went to sleep later
+        for the same moment.
+        """
+        while True:
+            await _settle()
+            due = [
+                wake
+                for wake, future in self._sleepers
+                if wake < until or (wake_at_until and wake == until)
+            ]
+            if not due:
+                self.now = until
+                await _settle()
+                return
+            self.now = min(due)
+            for item in [x for x in self._sleepers if x[0] == self.now]:
+                self._sleepers.remove(item)
+                if not item[1].done():
+                    item[1].set_result(None)
+
+    def patches(self):
+        return (
+            patch(
+                "custom_components.sleepme_thermostat.sleepme_api.time",
+                SimpleNamespace(monotonic=self.monotonic),
+            ),
+            patch(
+                "custom_components.sleepme_thermostat.sleepme_api.asyncio",
+                SimpleNamespace(sleep=self.sleep, Lock=asyncio.Lock),
+            ),
+        )
+
+
+async def _settle() -> None:
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+
+async def test_read_is_refused_while_a_command_waits(api: SleepMeAPI) -> None:
+    """The slot that frees next belongs to the command, not to a poll."""
+    clock = _EventClock()
+    for _ in range(MAX_REQUESTS_PER_MINUTE):
+        api._request_times.append(clock.now - 50.0)  # all free in 10 s
+    api.client.request.return_value = _ok_response()
+
+    time_patch, asyncio_patch = clock.patches()
+    with time_patch, asyncio_patch:
+        command = asyncio.create_task(
+            api.api_request("PATCH", "devices/x", data={}, retries=0)
+        )
+        await _settle()
+        with pytest.raises(SleepMeSlotReserved):
+            await api.api_request("GET", "devices/x", retries=0)
+        await clock.run_until(clock.now + 10.0)
+        assert await command == {"ok": True}
+
+    api._request_times.clear()
+    api._request_times.append(clock.now)
+    assert not api._waiting_commands
+
+
+async def test_waiting_commands_are_served_in_arrival_order(
+    api: SleepMeAPI,
+) -> None:
+    clock = _EventClock()
+    start = clock.now
+    for offset in range(MAX_REQUESTS_PER_MINUTE):
+        api._request_times.append(start - 59.0 + offset)  # one frees per second
+    order: list[str] = []
+
+    async def send(name: str) -> None:
+        await api.api_request("PATCH", f"devices/{name}", data={}, retries=0)
+        order.append(name)
+
+    api.client.request.return_value = _ok_response()
+    time_patch, asyncio_patch = clock.patches()
+    with time_patch, asyncio_patch:
+        tasks = []
+        for name in ("first", "second", "third"):
+            tasks.append(asyncio.create_task(send(name)))
+            await _settle()
+        await clock.run_until(start + 5.0)
+        await asyncio.gather(*tasks)
+
+    assert order == ["first", "second", "third"]
+    assert not api._waiting_commands
+
+
+async def test_cancelled_command_gives_its_place_back(api: SleepMeAPI) -> None:
+    clock = _EventClock()
+    for _ in range(MAX_REQUESTS_PER_MINUTE):
+        api._request_times.append(clock.now - 50.0)
+
+    time_patch, asyncio_patch = clock.patches()
+    with time_patch, asyncio_patch:
+        command = asyncio.create_task(
+            api.api_request("PATCH", "devices/x", data={}, retries=0)
+        )
+        await _settle()
+        assert len(api._waiting_commands) == 1
+        command.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await command
+
+    assert not api._waiting_commands
+
+
+async def test_two_docks_at_bedtime_never_lose_a_command(api: SleepMeAPI) -> None:
+    """Replay of 2026-11-18 19:12, when Chiva's temperature was rejected.
+
+    After a restart the three coordinators poll together every 30 s, so each
+    poll arrives exactly when its own entry from a minute ago expires, and its
+    timer fires before a command waiting for that same moment. Both Docks'
+    bedtime automations fire together: set the mode, wait 5 s, set the
+    temperature (1.5 s climate debounce). Every command must land within a
+    window, and no device may skip three polls in a row (that would make its
+    entities unavailable).
+    """
+    clock = _EventClock()
+    start = clock.now
+    api.client.request.return_value = _ok_response()
+    devices = ("ramon", "chiva", "tracker")
+    for poll_ago in (59.5, 29.5):
+        for _ in devices:
+            api._request_times.append(start - poll_ago)
+    sent: dict[str, float] = {}
+    skipped: dict[str, list[bool]] = {device: [] for device in devices}
+
+    async def command(name: str) -> None:
+        issued = clock.now
+        await api.api_request("PATCH", f"devices/{name}", data={}, retries=0)
+        sent[name] = clock.now - issued
+
+    async def poll(device: str) -> None:
+        try:
+            await api.api_request("GET", f"devices/{device}", retries=0)
+        except SleepMeRateLimited:
+            skipped[device].append(True)
+        else:
+            skipped[device].append(False)
+
+    events: list[tuple[float, str, str]] = [
+        (0.0, "command", "ramon-mode"),
+        (0.0, "command", "chiva-mode"),
+        (6.5, "command", "ramon-temperature"),
+        (6.6, "command", "chiva-temperature"),
+    ]
+    for tick in range(0, 180, 30):
+        events.extend((tick + 0.5, "poll", device) for device in devices)
+    events.sort()
+
+    time_patch, asyncio_patch = clock.patches()
+    with time_patch, asyncio_patch:
+        tasks = []
+        for at, kind, name in events:
+            await clock.run_until(start + at, wake_at_until=False)
+            job = command(name) if kind == "command" else poll(name)
+            tasks.append(asyncio.create_task(job))
+            await _settle()
+        await clock.run_until(start + 240.0)
+        await asyncio.gather(*tasks)
+
+    assert set(sent) == {
+        "ramon-mode",
+        "chiva-mode",
+        "ramon-temperature",
+        "chiva-temperature",
+    }
+    assert max(sent.values()) <= 60.0
+    for device, history in skipped.items():
+        longest = run = 0
+        for was_skipped in history:
+            run = run + 1 if was_skipped else 0
+            longest = max(longest, run)
+        assert longest < 3, device

@@ -1,3 +1,4 @@
 {
-    "name": "SleepMe (Chilipad Dock Pro)"
+    "name": "SleepMe",
+    "homeassistant": "2026.1.0"
 }
