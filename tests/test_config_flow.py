@@ -446,7 +446,7 @@ async def test_every_form_serializes_for_the_frontend(
     mock_sleepme_client: AsyncMock,
     tracker_status: dict,
 ) -> None:
-    """HA 2026.11 moved forms to probatio; each schema must still serialize."""
+    """HA 2026.9 moved forms to probatio; each schema must still serialize."""
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": SOURCE_USER}
     )
