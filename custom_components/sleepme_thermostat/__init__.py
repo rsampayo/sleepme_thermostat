@@ -8,7 +8,11 @@ from datetime import date, timedelta
 from typing import cast
 
 import httpx
-import voluptuous as vol
+
+try:
+    import probatio as vol
+except ImportError:  # Home Assistant before 2026.11 validates with voluptuous
+    import voluptuous as vol  # type: ignore[no-redef, unused-ignore]
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import (
     HomeAssistant,

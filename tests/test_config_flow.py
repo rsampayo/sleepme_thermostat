@@ -19,6 +19,7 @@ from homeassistant.config_entries import SOURCE_REAUTH, SOURCE_USER
 from homeassistant.const import UnitOfTime
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers.data_entry_flow import _BaseFlowManagerView
 
 from tests.common import MockConfigEntry
 from tests.const import MOCK_API_TOKEN, MOCK_DEVICE_ID, MOCK_NAME
@@ -431,3 +432,46 @@ async def test_tracker_options_reject_invalid_sleep_target(
     assert result["type"] is FlowResultType.FORM
     assert result["errors"] == {CONF_SLEEP_TARGET_HOURS: "invalid_sleep_target"}
     assert CONF_SLEEP_TARGET_HOURS not in entry.options
+
+
+def _serialized_fields(hass: HomeAssistant, result: dict) -> list[str]:
+    """Serialize a form the way the frontend receives it; return field names."""
+    view = _BaseFlowManagerView(hass.config_entries.flow)
+    return [field["name"] for field in view._prepare_result_json(result)["data_schema"]]
+
+
+async def test_every_form_serializes_for_the_frontend(
+    hass: HomeAssistant,
+    mock_flow_client: AsyncMock,
+    mock_sleepme_client: AsyncMock,
+    tracker_status: dict,
+) -> None:
+    """HA 2026.11 moved forms to probatio; each schema must still serialize."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    assert _serialized_fields(hass, result) == ["api_token"]
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"api_token": MOCK_API_TOKEN}
+    )
+    assert _serialized_fields(hass, result) == ["device_id"]
+
+    dock = _entry_with_default_options()
+    dock.add_to_hass(hass)
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": SOURCE_REAUTH, "entry_id": dock.entry_id},
+        data=dock.data,
+    )
+    assert _serialized_fields(hass, result) == ["api_token"]
+
+    mock_sleepme_client.get_device_status.return_value = tracker_status
+    tracker = _tracker_entry_with_default_options()
+    tracker.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(tracker.entry_id)
+    await hass.async_block_till_done()
+    result = await hass.config_entries.options.async_init(tracker.entry_id)
+    assert _serialized_fields(hass, result) == [
+        CONF_SCAN_INTERVAL,
+        CONF_SLEEP_TARGET_HOURS,
+    ]
