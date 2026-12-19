@@ -1018,6 +1018,60 @@ async def test_reopened_morning_stops_on_the_merged_report(
     await _advance(hass, freezer, timedelta(seconds=11))
 
 
+@pytest.mark.parametrize(
+    ("back_in_bed_for", "first_refresh_waits"),
+    [(timedelta(minutes=15), True), (timedelta(seconds=90), False)],
+    ids=["counted-return", "dropped-return"],
+)
+async def test_report_from_before_a_return_to_bed_is_not_the_exit_report(
+    hass: HomeAssistant,
+    mock_sleepme_client: AsyncMock,
+    tracker_status: dict,
+    freezer: FrozenDateTimeFactory,
+    back_in_bed_for: timedelta,
+    first_refresh_waits: bool,
+) -> None:
+    """Replay of 2026-12-17: up at 06:00, back in bed, up for good later.
+
+    Sleepme has finalized the 06:00 exit by the time the refresh runs. After a
+    return it counts, that report is stale and the refresh keeps trying until
+    the merged one lands. A return Sleepme drops leaves 06:00 as the real exit.
+    """
+    freezer.move_to("2026-07-13 06:00:00+00:00")
+    mock_sleepme_client.get_sleep_reports.return_value = [
+        _night("2026-07-13", "2026-07-13T05:00:00+00:00")
+    ]
+    live, reports, refresher = await _tracker_pair(
+        hass, mock_sleepme_client, tracker_status
+    )
+    stop = refresher.start()
+    with patch.object(
+        reports, "async_request_refresh", wraps=reports.async_request_refresh
+    ) as request_refresh:
+        await _set_in_bed(live, tracker_status, False)
+        await _advance(hass, freezer, timedelta(minutes=20) - back_in_bed_for)
+        await _set_in_bed(live, tracker_status, True)
+        await _advance(hass, freezer, back_in_bed_for)
+        await _set_in_bed(live, tracker_status, False)
+        assert request_refresh.call_count == 0
+
+        mock_sleepme_client.get_sleep_reports.return_value = [
+            _night("2026-07-13", "2026-07-13T06:00:00+00:00")
+        ]
+        await _advance(hass, freezer, BED_EXIT_DELAY + timedelta(seconds=1))
+        assert request_refresh.call_count == 1
+        assert refresher.pending is first_refresh_waits
+
+        mock_sleepme_client.get_sleep_reports.return_value = [
+            _night("2026-07-13", "2026-07-13T06:21:00+00:00", minutes=440)
+        ]
+        await _advance(hass, freezer, BED_EXIT_RETRY_DELAY)
+        assert request_refresh.call_count == (2 if first_refresh_waits else 1)
+        assert refresher.pending is False
+    stop()
+    await _advance(hass, freezer, timedelta(seconds=11))
+
+
 async def test_report_time_without_an_offset_is_ignored(
     hass: HomeAssistant,
     mock_sleepme_client: AsyncMock,
