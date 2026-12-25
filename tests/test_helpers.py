@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from custom_components.sleepme_thermostat.const import DOMAIN, MAX_TEMP_C, MIN_TEMP_C
 from custom_components.sleepme_thermostat.helpers import (
     build_device_info,
@@ -69,3 +71,10 @@ def test_build_device_info_handles_missing_keys():
     assert out["model"] is None
     assert out["sw_version"] is None
     assert out["serial_number"] is None
+
+
+@pytest.mark.parametrize("info", [{}, {"mac_address": None}, {"mac_address": ""}])
+def test_build_device_info_skips_connection_without_mac(info):
+    """No usable MAC means no connection (never (mac, None) or (mac, ""))."""
+    out = build_device_info("dev-3", "Dock Pro Nomac", info)
+    assert out["connections"] == set()
