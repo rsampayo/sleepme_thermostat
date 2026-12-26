@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pytest
-
 from custom_components.sleepme_thermostat.const import DOMAIN, MAX_TEMP_C, MIN_TEMP_C
 from custom_components.sleepme_thermostat.helpers import (
     build_device_info,
