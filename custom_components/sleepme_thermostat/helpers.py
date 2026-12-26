@@ -48,12 +48,17 @@ def build_device_info(device_id: str, display_name: str, info: dict) -> DeviceIn
     `display_name` is the full user-facing device name (e.g. "Dock Pro Ramon").
     Callers typically pass `entry.title`.
     """
+    mac = info.get("mac_address")
+    # The API may omit the MAC (stored as None); never register an empty one.
+    connections = (
+        {(CONNECTION_NETWORK_MAC, mac)} if isinstance(mac, str) and mac else set()
+    )
     return DeviceInfo(
         identifiers={(DOMAIN, device_id)},
         name=display_name,
         manufacturer="SleepMe",
         model=info.get("model"),
         sw_version=info.get("firmware_version"),
-        connections={(CONNECTION_NETWORK_MAC, info.get("mac_address", ""))},
+        connections=connections,
         serial_number=info.get("serial_number"),
     )
