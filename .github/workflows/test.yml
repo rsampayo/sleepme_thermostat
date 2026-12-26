@@ -98,11 +98,14 @@ jobs:
       - name: Install matrix-specific HA + test plugin
         # pytest-cov and pytest are transitive deps of the test plugin;
         # pinning them explicitly causes resolver conflicts on older phcc versions.
+        # habluetooth 10 (2026-12-20) removed util.recover_adapter, which the
+        # test plugins patch for every test; HA itself pins 6.x to 7.x.
         run: |
           pip install --upgrade-strategy eager \
             "homeassistant==${{ matrix.ha-version }}.*" \
             "${{ matrix.test-plugin }}" \
             pytest-cov \
-            "hypothesis>=6.119,<7"
+            "hypothesis>=6.119,<7" \
+            "habluetooth<10"
       - name: Run tests with coverage gate
         run: pytest --cov --cov-report=term-missing --cov-fail-under=80
