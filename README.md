@@ -48,7 +48,7 @@ See [Sleep Tracker features, formulas, and limitations](docs/sleep-tracker.md) f
 
 ## Requirements
 
-- Home Assistant Core **2026.1** or newer (tested on 2026.1, 2026.3, 2026.5 and 2026.11).
+- Home Assistant Core **2026.1** or newer (tested on 2026.1, 2026.3, 2026.5, 2026.11 and 2026.12).
 - A sleep.me account with at least one supported Chilipad or Sleep Tracker device.
 - A developer API token (generated in the sleep.me account portal, free).
 
@@ -170,6 +170,7 @@ The integration registers one logger: `custom_components.sleepme_thermostat`. Us
 | 2026.3.x  | 3.14   | tested |
 | 2026.5.x  | 3.14   | tested |
 | 2026.11.x | 3.14   | tested |
+| 2026.12.x | 3.14   | tested |
 
 Older HA versions may work but are not in the CI matrix.
 

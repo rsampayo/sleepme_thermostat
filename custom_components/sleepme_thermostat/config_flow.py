@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntry, ConfigFlowResult, OptionsFlow
 from homeassistant.const import UnitOfTime
@@ -31,6 +30,7 @@ from .sleepme_api import (
     SleepMeConnectionError,
     SleepMeRateLimited,
 )
+from .validation import vol
 
 _LOGGER = logging.getLogger(__name__)
 

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import dataclasses
+from typing import Any
+
 import pytest
 from custom_components.sleepme_thermostat.const import DOMAIN, MAX_TEMP_C, MIN_TEMP_C
 from custom_components.sleepme_thermostat.helpers import (
@@ -40,6 +43,13 @@ def test_clamp_api_sentinel_none():
     assert clamp_api_sentinel(None) is None
 
 
+def _field(device_info: Any, name: str) -> Any:
+    """Read a DeviceInfo field: a dict before HA 2026.11, a dataclass from then."""
+    if dataclasses.is_dataclass(device_info):
+        return getattr(device_info, name)
+    return device_info[name]
+
+
 def test_build_device_info_shape():
     info = {
         "model": "Dock Pro",
@@ -50,14 +60,14 @@ def test_build_device_info_shape():
     # Phase 5: build_device_info now accepts the full display name verbatim
     # (callers pass entry.title), so "Dock Pro Ramon" goes in unchanged.
     out = build_device_info("dev-1", "Dock Pro Ramon", info)
-    assert out["identifiers"] == {(DOMAIN, "dev-1")}
-    assert out["name"] == "Dock Pro Ramon"
-    assert out["manufacturer"] == "SleepMe"
-    assert out["model"] == "Dock Pro"
-    assert out["sw_version"] == "1.2.3"
-    assert out["serial_number"] == "SN-1"
+    assert _field(out, "identifiers") == {(DOMAIN, "dev-1")}
+    assert _field(out, "name") == "Dock Pro Ramon"
+    assert _field(out, "manufacturer") == "SleepMe"
+    assert _field(out, "model") == "Dock Pro"
+    assert _field(out, "sw_version") == "1.2.3"
+    assert _field(out, "serial_number") == "SN-1"
     # connections uses the CONNECTION_NETWORK_MAC constant
-    conn_set = out["connections"]
+    conn_set = _field(out, "connections")
     assert len(conn_set) == 1
     conn_type, conn_value = next(iter(conn_set))
     assert conn_type == "mac"
@@ -67,13 +77,13 @@ def test_build_device_info_shape():
 def test_build_device_info_handles_missing_keys():
     """Missing keys flow through as None — HA tolerates this."""
     out = build_device_info("dev-2", "Dock Pro Chiva", {})
-    assert out["model"] is None
-    assert out["sw_version"] is None
-    assert out["serial_number"] is None
+    assert _field(out, "model") is None
+    assert _field(out, "sw_version") is None
+    assert _field(out, "serial_number") is None
 
 
 @pytest.mark.parametrize("info", [{}, {"mac_address": None}, {"mac_address": ""}])
 def test_build_device_info_skips_connection_without_mac(info):
     """No usable MAC means no connection (never (mac, None) or (mac, ""))."""
     out = build_device_info("dev-3", "Dock Pro Nomac", info)
-    assert out["connections"] == set()
+    assert _field(out, "connections") == set()

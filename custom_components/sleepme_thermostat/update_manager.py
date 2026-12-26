@@ -27,7 +27,11 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
-from .const import MAX_SLEEP_REPORT_DAYS_BACK, SLEEP_REPORT_BACKFILL_INTERVAL
+from .const import (
+    MAX_SLEEP_REPORT_DAYS_BACK,
+    SLEEP_REPORT_BACKFILL_INTERVAL,
+    SLEEP_REPORT_COUNTED_RETURN,
+)
 from .sleep_reports import (
     has_finalized_session,
     hypnogram_timeline,
@@ -334,6 +338,9 @@ class BedExitReportRefresh:
         self._match_window = match_window
         self._exit_time: datetime | None = None
         self._report_exit_before: datetime | None = None
+        self._entered_bed_at: datetime | None = None
+        self._counted_entry: datetime | None = None
+        self._entry_before_exit: datetime | None = None
         self._retries_left = 0
 
     @property
@@ -374,12 +381,15 @@ class BedExitReportRefresh:
         delivering this exit's report. The report's own exit time must be
         newer than before the exit and close to it. Sleepme's exit time can
         trail the Tracker's, or precede it when a short return to bed is not
-        counted, hence the window.
+        counted, hence the window. After a return to bed Sleepme does count,
+        an earlier exit of the same morning is not this exit's report.
         """
         latest = self._latest_report_exit()
         if latest is None or self._exit_time is None:
             return False
         if self._report_exit_before is not None and latest <= self._report_exit_before:
+            return False
+        if self._entry_before_exit is not None and latest <= self._entry_before_exit:
             return False
         return latest >= self._exit_time - self._match_window
 
@@ -388,6 +398,7 @@ class BedExitReportRefresh:
         in_bed = self._in_bed()
         if in_bed is None:
             return
+        self._track_bed_entries(in_bed)
         if in_bed and (self.pending or self._retries_left):
             _LOGGER.debug("Sleeper is back in bed; report refresh cancelled")
             self._cancel()
@@ -395,9 +406,21 @@ class BedExitReportRefresh:
             _LOGGER.debug("Bed empty; refreshing sleep reports in %s", self._delay)
             self._exit_time = dt_util.utcnow()
             self._report_exit_before = self._latest_report_exit()
+            self._entry_before_exit = self._counted_entry
             self._retries_left = self._max_retries
             self._schedule(self._delay)
         self._was_in_bed = in_bed
+
+    def _track_bed_entries(self, in_bed: bool) -> None:
+        now = dt_util.utcnow()
+        if in_bed and self._was_in_bed is False:
+            self._entered_bed_at = now
+            return
+        if in_bed or not self._was_in_bed or self._entered_bed_at is None:
+            return
+        stay = now - self._entered_bed_at
+        if stay >= timedelta(seconds=SLEEP_REPORT_COUNTED_RETURN):
+            self._counted_entry = self._entered_bed_at
 
     def _schedule(self, delay: timedelta) -> None:
         self._cancel_timer = async_call_later(self._hass, delay, self._fire)
