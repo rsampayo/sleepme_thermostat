@@ -26,8 +26,17 @@ jobs:
         run: ruff format --check custom_components tests
 
   typecheck:
-    name: mypy
+    name: mypy (HA ${{ matrix.ha-version }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 2026.5 still validates with voluptuous; 2026.12 with probatio.
+        include:
+          - ha-version: "2026.5"
+            install: "-r requirements_test.txt"
+          - ha-version: "2026.12"
+            install: "homeassistant==2026.12.* pytest-homeassistant==2026.12.2"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -35,7 +44,7 @@ jobs:
           python-version: "3.14"
           cache: pip
       - run: pip install mypy==1.13.0
-      - run: pip install -r requirements_test.txt
+      - run: pip install ${{ matrix.install }}
       - name: mypy (strict in Phase 4)
         run: mypy custom_components/sleepme_thermostat
 
@@ -75,6 +84,9 @@ jobs:
             python-version: "3.14"
           - ha-version: "2026.11"
             test-plugin: "pytest-homeassistant==2026.11.1"
+            python-version: "3.14"
+          - ha-version: "2026.12"
+            test-plugin: "pytest-homeassistant==2026.12.2"
             python-version: "3.14"
     steps:
       - uses: actions/checkout@v4

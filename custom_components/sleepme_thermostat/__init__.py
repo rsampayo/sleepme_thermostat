@@ -8,7 +8,6 @@ from datetime import date, timedelta
 from typing import cast
 
 import httpx
-import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import (
     HomeAssistant,
@@ -55,6 +54,7 @@ from .update_manager import (
     SleepMeUpdateManager,
     SleepReportUpdateManager,
 )
+from .validation import vol
 
 _LOGGER = logging.getLogger(__name__)
 

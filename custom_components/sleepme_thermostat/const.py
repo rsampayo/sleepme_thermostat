@@ -71,3 +71,7 @@ SLEEP_REPORT_BED_EXIT_MAX_RETRIES = 2
 # the Tracker's. On 2026-11-27 Sleepme's exit came 29 minutes before the one
 # the refresh was waiting on, because a 90-second return to bed was not counted.
 SLEEP_REPORT_EXIT_MATCH_WINDOW = 60 * 60
+# Sleepme drops a return to bed this short (90 s on 2026-11-27, 2 min on
+# 2026-12-16) but counts one of 4 minutes (2026-12-09, 2026-12-17). After a
+# counted return, a report ending before it cannot be this exit's report.
+SLEEP_REPORT_COUNTED_RETURN = 3 * 60
